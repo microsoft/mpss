@@ -1,0 +1,370 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Windows + macOS: configure, build, and RUN the full test suite.
+  # Tests self-skip (GTEST_SKIP) when no hardware backend is available, so a
+  # backend-less runner still exercises every non-hardware code path and, on
+  # Windows, the real CNG backend.
+  # -------------------------------------------------------------------------
+  desktop:
+    name: ${{ matrix.name }} ${{ matrix.configuration }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows,          os: windows-2022,  preset: win-vs2022-x64,        configuration: Debug,   bindir: "Debug/" }
+          - { name: Windows,          os: windows-2022,  preset: win-vs2022-x64,        configuration: Release, bindir: "Release/" }
+          - { name: Windows (shared), os: windows-2022,  preset: win-vs2022-x64-shared, configuration: Debug,   bindir: "Debug/" }
+          - { name: Windows (shared), os: windows-2022,  preset: win-vs2022-x64-shared, configuration: Release, bindir: "Release/" }
+          - { name: macOS,            os: macos-15,      preset: macos-arm64-debug,     configuration: Debug,   bindir: "" }
+          - { name: macOS,            os: macos-15,      preset: macos-arm64-release,   configuration: Release, bindir: "" }
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Resolve runner image version (cache key)
+        shell: bash
+        run: echo "ImageVersion=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.os == 'Windows' && '~/AppData/Local/vcpkg/archives' || '~/.cache/vcpkg/archives' }}
+          key: ${{ matrix.os }}-vcpkg-${{ hashFiles('vcpkg.json') }}-${{ matrix.preset }}-${{ env.ImageVersion }}
+          restore-keys: |
+            ${{ matrix.os }}-vcpkg-${{ hashFiles('vcpkg.json') }}-
+            ${{ matrix.os }}-vcpkg-
+
+      - name: Set up vcpkg
+        uses: ./.github/actions/setup-vcpkg
+
+      - name: Configure
+        shell: bash
+        run: cmake -S . --preset "${{ matrix.preset }}"
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cmake --build "out/build/${{ matrix.preset }}" --config "${{ matrix.configuration }}"
+          else
+            cmake --build "out/build/${{ matrix.preset }}"
+          fi
+
+      - name: Test
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="out/build/${{ matrix.preset }}/bin/${{ matrix.bindir }}mpss_tests"
+          [ "$RUNNER_OS" = "Windows" ] && BIN="${BIN}.exe"
+          if [ ! -f "$BIN" ]; then
+            echo "Test binary not found at $BIN" >&2
+            find "out/build/${{ matrix.preset }}/bin" -maxdepth 2 -name 'mpss_tests*' || true
+            exit 1
+          fi
+          "$BIN"
+
+  # -------------------------------------------------------------------------
+  # Linux (GCC): mpss has no native Linux backend, so we build with the YubiKey
+  # backend enabled. This is our GCC / libstdc++ portability guard. Build only:
+  # without a physical YubiKey the tests cannot run meaningfully.
+  # -------------------------------------------------------------------------
+  linux:
+    name: Linux ${{ matrix.configuration }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { preset: linux-x64-with-yubikey-debug,   configuration: Debug }
+          - { preset: linux-x64-with-yubikey-release, configuration: Release }
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Install pcsclite (YubiKey dependency)
+        run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev
+
+      - name: Resolve runner image version (cache key)
+        shell: bash
+        run: echo "ImageVersion=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: linux-vcpkg-${{ hashFiles('vcpkg.json') }}-${{ matrix.preset }}-${{ env.ImageVersion }}
+          restore-keys: |
+            linux-vcpkg-${{ hashFiles('vcpkg.json') }}-
+            linux-vcpkg-
+
+      - name: Set up vcpkg
+        uses: ./.github/actions/setup-vcpkg
+
+      - name: Configure
+        shell: bash
+        run: cmake -S . --preset "${{ matrix.preset }}"
+
+      - name: Build
+        shell: bash
+        run: cmake --build "out/build/${{ matrix.preset }}"
+
+  # -------------------------------------------------------------------------
+  # Android build-only: cross-compiles both supported ABIs.
+  # -------------------------------------------------------------------------
+  android-build:
+    name: Android build ${{ matrix.configuration }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { configuration: Debug,   x64: android-x64-debug,   arm64: android-arm64-debug }
+          - { configuration: Release, x64: android-x64-release, arm64: android-arm64-release }
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          set +o pipefail
+          yes | cmake -P scripts/bootstrap_android_sdk.cmake
+
+      - name: Resolve runner image version (cache key)
+        shell: bash
+        run: echo "ImageVersion=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: android-build-vcpkg-${{ hashFiles('vcpkg.json') }}-${{ matrix.configuration }}-${{ env.ImageVersion }}
+          restore-keys: |
+            android-build-vcpkg-${{ hashFiles('vcpkg.json') }}-
+            android-build-vcpkg-
+
+      - name: Set up vcpkg
+        uses: ./.github/actions/setup-vcpkg
+
+      - name: Configure and build (x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . --preset "${{ matrix.x64 }}"
+          cmake --build "out/build/${{ matrix.x64 }}"
+
+      - name: Configure and build (arm64-v8a)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . --preset "${{ matrix.arm64 }}"
+          cmake --build "out/build/${{ matrix.arm64 }}"
+
+  # -------------------------------------------------------------------------
+  # Android emulator: builds the instrumentation APK from tests/android and
+  # runs its native gtest suite through TestRunner on an x86_64 emulator.
+  # -------------------------------------------------------------------------
+  android-emulator:
+    name: Android emulator ${{ matrix.configuration }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { configuration: Debug,   preset: android-x64-debug }
+          - { configuration: Release, preset: android-x64-release }
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          set +o pipefail
+          yes | cmake -P scripts/bootstrap_android_sdk.cmake
+
+      - name: Resolve runner image version (cache key)
+        shell: bash
+        run: echo "ImageVersion=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: android-emulator-vcpkg-${{ hashFiles('vcpkg.json') }}-${{ matrix.configuration }}-${{ env.ImageVersion }}
+          restore-keys: |
+            android-emulator-vcpkg-${{ hashFiles('vcpkg.json') }}-
+            android-emulator-vcpkg-
+
+      - name: Set up vcpkg
+        uses: ./.github/actions/setup-vcpkg
+
+      - name: Run instrumentation tests on emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          disable-animations: true
+          script: bash .github/scripts/run-android-instrumentation.sh "${{ matrix.preset }}"
+
+  # -------------------------------------------------------------------------
+  # iOS XCFramework packaging.
+  # -------------------------------------------------------------------------
+  ios-xcframework:
+    name: iOS XCFramework ${{ matrix.configuration }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Resolve runner image version (cache key)
+        shell: bash
+        run: echo "ImageVersion=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: ios-xcframework-vcpkg-${{ hashFiles('vcpkg.json') }}-${{ matrix.configuration }}-${{ env.ImageVersion }}
+          restore-keys: |
+            ios-xcframework-vcpkg-${{ hashFiles('vcpkg.json') }}-
+            ios-xcframework-vcpkg-
+
+      - name: Set up vcpkg
+        uses: ./.github/actions/setup-vcpkg
+
+      - name: Build iOS XCFrameworks
+        shell: bash
+        run: cmake -DBUILD_TYPE="${{ matrix.configuration }}" -P cmake/ios_xcframework.cmake
+
+  # -------------------------------------------------------------------------
+  # iOS simulator: run the hosted XCTest bundle, which invokes the native gtest suite.
+  # -------------------------------------------------------------------------
+  ios-simulator:
+    name: iOS simulator ${{ matrix.configuration }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+    env:
+      BUNDLE_ID: com.microsoft.mpss.tests
+      BUILD_DIR: out/build/ios-sim
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Resolve runner image version (cache key)
+        shell: bash
+        run: echo "ImageVersion=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: ios-simulator-vcpkg-${{ hashFiles('vcpkg.json') }}-${{ matrix.configuration }}-${{ env.ImageVersion }}
+          restore-keys: |
+            ios-simulator-vcpkg-${{ hashFiles('vcpkg.json') }}-
+            ios-simulator-vcpkg-
+
+      - name: Set up vcpkg
+        uses: ./.github/actions/setup-vcpkg
+
+      - name: Configure iOS XCTest host
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B "$BUILD_DIR" -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT=iphonesimulator \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.3 \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=arm64-ios-simulator \
+            -DVCPKG_HOST_TRIPLET=arm64-osx \
+            -DMPSS_BUILD_MPSS_CORE_STATIC=YES \
+            -DMPSS_BUILD_MPSS_OPENSSL_STATIC=YES \
+            -DMPSS_BUILD_TESTS=YES \
+            -DMPSS_BACKEND_YUBIKEY=NO \
+            -DMPSS_IOS_TEST_BUNDLE_IDENTIFIER="$BUNDLE_ID"
+
+      - name: Boot iOS simulator
+        id: sim
+        shell: bash
+        run: |
+          set -euo pipefail
+          RT=$(xcrun simctl list runtimes available -j | python3 -c "import json,sys; r=[x for x in json.load(sys.stdin)['runtimes'] if x.get('isAvailable') and 'iOS' in x.get('name','')]; r.sort(key=lambda z: z.get('version','')); print(r[-1]['identifier'] if r else '')" || true)
+          if [ -z "$RT" ]; then echo "No available iOS simulator runtime" >&2; xcrun simctl list runtimes >&2; exit 1; fi
+          DT=$(xcrun simctl list devicetypes -j | python3 -c "import json,sys; d=[x['identifier'] for x in json.load(sys.stdin)['devicetypes'] if 'iPhone' in x.get('name','')]; p='com.apple.CoreSimulator.SimDeviceType.iPhone-16'; print(p if p in d else (d[-1] if d else ''))" || true)
+          if [ -z "$DT" ]; then echo "No iPhone device type available" >&2; exit 1; fi
+          echo "Runtime:     $RT"
+          echo "Device type: $DT"
+          UDID=$(xcrun simctl create mpss-ios-sim "$DT" "$RT")
+          echo "UDID: $UDID"
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+
+      - name: Run XCTest on simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          UDID="${{ steps.sim.outputs.udid }}"
+          xcodebuild \
+            -project "$BUILD_DIR/mpss.xcodeproj" \
+            -scheme mpss_ios_test_host \
+            -configuration "${{ matrix.configuration }}" \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -parallel-testing-enabled NO \
+            test 2>&1 | tee xctest.log
+          grep -Eq '\[  PASSED  \] [1-9][0-9]* tests?' xctest.log
+
+      - name: Shut down simulator
+        if: always()
+        shell: bash
+        run: |
+          UDID="${{ steps.sim.outputs.udid }}"
+          if [ -n "${UDID:-}" ]; then
+            xcrun simctl shutdown "$UDID" || true
+            xcrun simctl delete "$UDID" || true
+          fi
