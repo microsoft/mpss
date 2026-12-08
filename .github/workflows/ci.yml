@@ -126,7 +126,7 @@ jobs:
         run: cmake --build "out/build/${{ matrix.preset }}"
 
   # -------------------------------------------------------------------------
-  # Android build-only: cross-compiles both supported ABIs.
+  # Android build-only: cross-compiles shared libraries for both supported ABIs.
   # -------------------------------------------------------------------------
   android-build:
     name: Android build ${{ matrix.configuration }}
@@ -136,8 +136,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { configuration: Debug,   x64: android-x64-debug,   arm64: android-arm64-debug }
-          - { configuration: Release, x64: android-x64-release, arm64: android-arm64-release }
+          - { configuration: Debug,   x64: android-x64-shared-debug,   arm64: android-arm64-shared-debug }
+          - { configuration: Release, x64: android-x64-shared-release, arm64: android-arm64-shared-release }
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
@@ -172,14 +172,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S . --preset "${{ matrix.x64 }}"
+          cmake -S . --preset "${{ matrix.x64 }}" -DMPSS_BUILD_TESTS=OFF
           cmake --build "out/build/${{ matrix.x64 }}"
 
       - name: Configure and build (arm64-v8a)
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S . --preset "${{ matrix.arm64 }}"
+          cmake -S . --preset "${{ matrix.arm64 }}" -DMPSS_BUILD_TESTS=OFF
           cmake --build "out/build/${{ matrix.arm64 }}"
 
   # -------------------------------------------------------------------------

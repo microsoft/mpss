@@ -4,10 +4,8 @@ name: Sanitizers
 # so it evolves independently of the main build+test pipeline (ci.yml). Two jobs:
 #
 # * Linux ASan+UBSan (gcc/clang): the only target with UndefinedBehaviorSanitizer.
-#   mpss has no native Linux backend, so it is built with the YubiKey backend and the
-#   hardware-backed key tests self-skip; the backend-INDEPENDENT code still runs under
-#   the sanitizers — most importantly the reference-PEM binary parser/encoder
-#   (mpss-openssl/provider/reference.cpp) and its bounds checks (untrusted input).
+#   MPSS has no native Linux backend. The job builds the YubiKey backend but runs
+#   only the digest and reference-PEM framing tests, which need no hardware.
 #
 # * Windows ASan (MSVC /fsanitize=address, VS2019 16.9+): on the hosted Windows runner
 #   the CNG backend is live, so the key/provider tests actually RUN and ASan covers the
@@ -80,7 +78,7 @@ jobs:
         shell: bash
         run: cmake --build build-asan
 
-      - name: Run test suite under sanitizers
+      - name: Run digest and reference-PEM framing tests under sanitizers
         shell: bash
         env:
           # Leak detection is intentionally disabled here: this job targets
@@ -91,11 +89,7 @@ jobs:
           # Ref: https://clang.llvm.org/docs/LeakSanitizer.html
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:strict_string_checks=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        # Restricted to backend-INDEPENDENT tests: mpss has no native Linux backend, so
-        # it is built with the YubiKey backend, whose key tests FAIL (not skip) without a
-        # physical key. MPSSDigest.* is the backend-free digest suite that runs under the
-        # sanitizers here.
-        run: build-asan/bin/mpss_tests "--gtest_filter=MPSSDigest.*"
+        run: build-asan/bin/mpss_tests "--gtest_filter=MPSSDigest.*:MPSSStore.ReferencePemFraming*"
 
   asan-windows:
     name: Windows ASan
